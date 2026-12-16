@@ -15,6 +15,7 @@ import {
   getAttemptResult,
   getAttemptReview,
   requestMoreAttempts,
+  abandonPracticeAttempt,
 } from "../../services/public/mockTestService";
 import { getUserProfile } from "../../services/authService";
 
@@ -33,6 +34,8 @@ const ERROR_STATUS_MAP: Record<string, number> = {
   ATTEMPT_NOT_IN_PROGRESS: 409,
   SECTION_TIMING_NOT_ENABLED: 400,
   ALREADY_LAST_SECTION: 400,
+  PREVIOUS_ATTEMPT_AUTO_SUBMITTED: 409,
+  ONLY_PRACTICE_CAN_BE_CANCELLED: 409,
 };
 
 function respondError(res: any, error: any, fallback: string) {
@@ -64,7 +67,7 @@ router.get("/series/:seriesId", async (req, res) => {
   }
 });
 
-// GET /api/mock-tests/tests/:testId  — instructions + questions (no correct answers), before Start is clicked
+// GET /api/mock-tests/tests/:testId  — instructions: test + question counts only (no question text before Start)
 router.get("/tests/:testId", async (req, res) => {
   try {
     const result = await getTestForTaking(decodeURIComponent(req.params.testId));
@@ -97,7 +100,7 @@ router.post("/tests/:testId/start", async (req, res) => {
   }
 });
 
-// POST /api/mock-tests/tests/:testId/start-practice  { section? }  — untimed, never counts toward max_attempts
+// POST /api/mock-tests/tests/:testId/start-practice  { section? }  — timed like the real test, never counts toward max_attempts or ranking
 router.post("/tests/:testId/start-practice", async (req, res) => {
   try {
     const userSub = (req as any).user?.sub;
@@ -150,6 +153,17 @@ router.post("/attempts/:attemptId/submit", async (req, res) => {
     res.json({ success: true, data: attempt });
   } catch (error) {
     respondError(res, error, "Failed to submit attempt");
+  }
+});
+
+// POST /api/mock-tests/attempts/:attemptId/abandon  — cancels an in-progress PRACTICE attempt (real attempts can only be submitted)
+router.post("/attempts/:attemptId/abandon", async (req, res) => {
+  try {
+    const userSub = (req as any).user?.sub;
+    await abandonPracticeAttempt(decodeURIComponent(req.params.attemptId), userSub);
+    res.json({ success: true });
+  } catch (error) {
+    respondError(res, error, "Failed to cancel practice");
   }
 });
 

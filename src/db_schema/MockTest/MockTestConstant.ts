@@ -15,6 +15,9 @@ export const MOCK_TEST = {
   sections: "sections",
   /** Optional: section name -> minutes. When set (non-empty), the test runs in section-locked mode — each section gets its own countdown, auto-advances to the next on expiry, and a student can't switch back to a finished section. Absent = one whole-test timer only (the default). */
   section_durations: "section_durations",
+  /** Admin-written general rules, one per line — see IMockTest.instructions_en. */
+  instructions_en: "instructions_en",
+  instructions_hi: "instructions_hi",
   is_published: "is_published",
   /** Default per-student attempt cap; a student can be granted more via an approved MockTestAttemptRequest. */
   max_attempts: "max_attempts",

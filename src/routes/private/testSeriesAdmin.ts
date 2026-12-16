@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { authenticateTokenAndEmail, requireRole } from "../../middlewares/authMiddleware";
+import { pickFields } from "../../services/private/mockTestAdminService";
 import {
   createTestSeries,
   listAllTestSeries,
@@ -7,6 +8,7 @@ import {
   updateTestSeries,
   publishTestSeries,
   deleteTestSeriesCascade,
+  TEST_SERIES_EDITABLE_FIELDS,
 } from "../../services/private/testSeriesAdminService";
 
 const router = Router();
@@ -15,6 +17,13 @@ router.use(requireRole("admin", "test_series_manager"));
 
 function respondError(res: any, error: any, fallback: string) {
   console.error(error);
+  if (error?.message === "TEST_HAS_ATTEMPTS") {
+    return res.status(409).json({
+      success: false,
+      error: "TEST_HAS_ATTEMPTS",
+      message: "Students have attempted tests in this series, so deleting it would erase their results. Unpublish it instead.",
+    });
+  }
   res.status(400).json({ success: false, error: error?.message || fallback });
 }
 
@@ -54,7 +63,9 @@ router.get("/:id", async (req, res) => {
 // PATCH /api/test-series-admin/:id
 router.patch("/:id", async (req, res) => {
   try {
-    await updateTestSeries(decodeURIComponent(req.params.id), req.body);
+    const updates = pickFields(req.body, TEST_SERIES_EDITABLE_FIELDS);
+    if (Object.keys(updates).length === 0) return res.status(400).json({ success: false, error: "No editable fields provided" });
+    await updateTestSeries(decodeURIComponent(req.params.id), updates);
     res.json({ success: true });
   } catch (error) {
     respondError(res, error, "Failed to update test series");

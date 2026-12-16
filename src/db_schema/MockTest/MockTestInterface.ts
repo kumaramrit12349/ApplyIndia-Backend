@@ -21,6 +21,9 @@ export interface IMockTest {
   /** Epoch ms — the test is only startable within [available_from, available_to] when either is set, even if is_published is true. */
   available_from?: number;
   available_to?: number;
+  /** Admin-written general rules for this test, one instruction per line (plain text). Empty/absent = the frontend's default rules. Test facts (question count, duration, marking, section timing) are never written here — they're always generated from the test's own settings. */
+  instructions_en?: string;
+  instructions_hi?: string;
 
   created_at?: number;
   modified_at?: number;

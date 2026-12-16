@@ -23,6 +23,107 @@ export function questionSkPrefix(testSk: string): string {
   return `${bareId}#${MOCK_TEST_SUB_ITEM_TYPE.QUESTION}#`;
 }
 
+/** Fields an admin may set on a test via PATCH — keys, type and series_id are never writable from a request body. */
+export const MOCK_TEST_EDITABLE_FIELDS = [
+  "title_en",
+  "title_hi",
+  "duration_minutes",
+  "marks_per_correct",
+  "negative_marks_per_wrong",
+  "sections",
+  "section_durations",
+  "max_attempts",
+  "available_from",
+  "available_to",
+  "instructions_en",
+  "instructions_hi",
+] as const;
+
+/** Test fields that change how existing attempts were timed or scored — frozen once anyone has attempted the test. */
+export const MOCK_TEST_SCORING_FIELDS = ["duration_minutes", "marks_per_correct", "negative_marks_per_wrong", "sections", "section_durations"] as const;
+
+/** Fields an admin may set on a question via PATCH. */
+export const MOCK_TEST_QUESTION_EDITABLE_FIELDS = [
+  "question_en",
+  "question_hi",
+  "options_en",
+  "options_hi",
+  "correct_option_index",
+  "section",
+  "order",
+  "explanation_en",
+  "explanation_hi",
+] as const;
+
+/** Question fields that change what an attempt was scored against (or where it was served) — frozen once anyone has attempted the test. Wording/typo fixes stay allowed. */
+export const MOCK_TEST_QUESTION_SCORING_FIELDS = ["correct_option_index", "section", "order"] as const;
+
+/** Copies only the allowlisted keys that are actually present on the body (null stays null, so a field can still be cleared). */
+export function pickFields<K extends string>(body: Record<string, any> | undefined, fields: readonly K[]): Partial<Record<K, any>> {
+  const picked: Partial<Record<K, any>> = {};
+  for (const f of fields) if (body && Object.prototype.hasOwnProperty.call(body, f)) picked[f] = body[f];
+  return picked;
+}
+
+/** True when any of `fields` in `updates` differs from the stored value — the admin UI re-sends unchanged fields on every save, so presence alone isn't a change. */
+export function changesAny(existing: Record<string, any>, updates: Record<string, any>, fields: readonly string[]): boolean {
+  return fields.some((f) => f in updates && JSON.stringify(updates[f] ?? null) !== JSON.stringify(existing[f] ?? null));
+}
+
+/** A question's sk is `<testUlid>#QUESTION#<id>` — recovers the owning test's full sk, or null if this isn't a question sk at all. */
+export function testSkFromQuestionSk(questionSk: string): string | null {
+  const marker = `#${MOCK_TEST_SUB_ITEM_TYPE.QUESTION}#`;
+  if (!questionSk.includes(marker)) return null;
+  return `${TABLE_PK_MAPPER.MockTest}${questionSk.split(marker)[0]}`;
+}
+
+export async function getQuestionBySk(questionSk: string): Promise<IMockTestQuestion | null> {
+  if (!testSkFromQuestionSk(questionSk)) return null;
+  const results = await fetchDynamoDB<IMockTestQuestion>(ALL_TABLE_NAMES.MockTest, questionSk);
+  const item = results[0];
+  return item && item.type === MOCK_TEST_ITEM_TYPE.QUESTION ? item : null;
+}
+
+/** True once any student (real or practice) has started this test — from then on its scoring-relevant content is frozen so stored scores and the answer review stay consistent. */
+export async function testHasAttempts(testSk: string): Promise<boolean> {
+  const attempts = await fetchDynamoDB<{ sk: string }>(ALL_TABLE_NAMES.MockTestAttempt, undefined, ["sk"], { test_id: testSk }, "#test_id = :test_id");
+  return attempts.length > 0;
+}
+
+/**
+ * Everything that would make a published test broken or misleading for a
+ * student — returns human-readable problems (empty = OK to publish).
+ */
+export async function validateTestForPublish(testSk: string): Promise<string[]> {
+  const test = await getMockTestBySk(testSk);
+  if (!test) return ["Test not found."];
+  const questions = await listQuestionsForAdmin(testSk);
+  const problems: string[] = [];
+  if (questions.length === 0) problems.push("The test has no questions.");
+  if (!Number.isFinite(test.duration_minutes) || test.duration_minutes <= 0) problems.push("Duration must be more than 0 minutes.");
+
+  const sections = test.sections ?? [];
+  if (sections.length > 0) {
+    const orphanSections = [...new Set(questions.map((q) => q.section).filter((s) => !sections.includes(s)))];
+    if (orphanSections.length > 0) {
+      problems.push(`Some questions use sections that aren't in the test's section list: ${orphanSections.join(", ")}.`);
+    }
+    const emptySections = sections.filter((s) => !questions.some((q) => q.section === s));
+    if (emptySections.length > 0) problems.push(`These sections have no questions: ${emptySections.join(", ")}.`);
+  }
+
+  const durations = test.section_durations;
+  if (durations && Object.keys(durations).length > 0) {
+    const missing = sections.filter((s) => !(Number(durations[s]) > 0));
+    if (missing.length > 0) problems.push(`Section-wise timing is on, but these sections have no time set: ${missing.join(", ")}.`);
+    const total = sections.reduce((sum, s) => sum + (Number(durations[s]) || 0), 0);
+    if (missing.length === 0 && total !== test.duration_minutes) {
+      problems.push(`Section times add up to ${total} min, but the test duration is ${test.duration_minutes} min.`);
+    }
+  }
+  return problems;
+}
+
 export async function createMockTest(
   input: Omit<IMockTest, "pk" | "sk" | "type">
 ): Promise<IMockTest> {

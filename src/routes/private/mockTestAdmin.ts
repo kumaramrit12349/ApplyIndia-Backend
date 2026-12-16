@@ -18,6 +18,16 @@ import {
   listAttemptRequestsForAdmin,
   approveAttemptRequest,
   rejectAttemptRequest,
+  testHasAttempts,
+  validateTestForPublish,
+  getQuestionBySk,
+  testSkFromQuestionSk,
+  pickFields,
+  changesAny,
+  MOCK_TEST_EDITABLE_FIELDS,
+  MOCK_TEST_SCORING_FIELDS,
+  MOCK_TEST_QUESTION_EDITABLE_FIELDS,
+  MOCK_TEST_QUESTION_SCORING_FIELDS,
 } from "../../services/private/mockTestAdminService";
 import { extractTextFromDocument, parseMockTestQuestions } from "../../utils/mockTestPdfParser";
 
@@ -32,6 +42,16 @@ function respondError(res: any, error: any, fallback: string) {
   console.error(error);
   const status = error?.message === "UNSUPPORTED_FILE_TYPE" ? 415 : 400;
   res.status(status).json({ success: false, error: error?.message || fallback });
+}
+
+const LOCKED_MESSAGE =
+  "Students have already attempted this test, so its questions, answers, sections, marking and timing are locked (wording fixes are still allowed). Create a new test for content changes.";
+
+/** 409 with a readable message when the test already has attempts — returns true if the response was sent. */
+async function rejectIfAttempted(res: any, testSk: string): Promise<boolean> {
+  if (!(await testHasAttempts(testSk))) return false;
+  res.status(409).json({ success: false, error: "TEST_HAS_ATTEMPTS", message: LOCKED_MESSAGE });
+  return true;
 }
 
 // GET /api/mock-test-admin/series/:seriesId/tests
@@ -58,6 +78,8 @@ router.post("/series/:seriesId/tests", async (req, res) => {
       available_from,
       available_to,
       section_durations,
+      instructions_en,
+      instructions_hi,
     } = req.body;
     if (!title_en || !duration_minutes) {
       return res.status(400).json({ success: false, error: "title_en and duration_minutes are required" });
@@ -75,6 +97,8 @@ router.post("/series/:seriesId/tests", async (req, res) => {
       available_from: available_from ?? undefined,
       available_to: available_to ?? undefined,
       section_durations: section_durations && Object.keys(section_durations).length > 0 ? section_durations : undefined,
+      instructions_en: typeof instructions_en === "string" && instructions_en.trim() ? instructions_en : undefined,
+      instructions_hi: typeof instructions_hi === "string" && instructions_hi.trim() ? instructions_hi : undefined,
     });
     res.json({ success: true, data: test });
   } catch (error) {
@@ -96,7 +120,23 @@ router.get("/tests/:testId", async (req, res) => {
 // PATCH /api/mock-test-admin/tests/:testId
 router.patch("/tests/:testId", async (req, res) => {
   try {
-    await updateMockTest(decodeURIComponent(req.params.testId), req.body);
+    const testSk = decodeURIComponent(req.params.testId);
+    const existing = await getMockTestBySk(testSk);
+    if (!existing) return res.status(404).json({ success: false, error: "TEST_NOT_FOUND" });
+    const updates = pickFields(req.body, MOCK_TEST_EDITABLE_FIELDS);
+    if (Object.keys(updates).length === 0) return res.status(400).json({ success: false, error: "No editable fields provided" });
+    // A mark that differs only by rounding (a stored 0.3333 vs the form's 0.33) isn't a real scoring change. On a test
+    // that already has attempts, keep the stored value so a plain wording edit isn't refused and existing scores stay consistent.
+    const roundingOnly = MOCK_TEST_SCORING_FIELDS.filter((f) => {
+      const next = (updates as Record<string, unknown>)[f];
+      const prev = existing[f];
+      return typeof next === "number" && typeof prev === "number" && next !== prev && Math.abs(next - prev) < 0.005;
+    });
+    if (roundingOnly.length > 0 && (await testHasAttempts(testSk))) {
+      for (const f of roundingOnly) delete (updates as Record<string, unknown>)[f];
+    }
+    if (changesAny(existing, updates, MOCK_TEST_SCORING_FIELDS) && (await rejectIfAttempted(res, testSk))) return;
+    await updateMockTest(testSk, updates);
     res.json({ success: true });
   } catch (error) {
     respondError(res, error, "Failed to update test");
@@ -117,7 +157,14 @@ router.get("/tests/:testId/preview", async (req, res) => {
 // PATCH /api/mock-test-admin/tests/:testId/publish  { is_published }
 router.patch("/tests/:testId/publish", async (req, res) => {
   try {
-    await publishMockTest(decodeURIComponent(req.params.testId), !!req.body.is_published);
+    const testSk = decodeURIComponent(req.params.testId);
+    if (req.body.is_published) {
+      const problems = await validateTestForPublish(testSk);
+      if (problems.length > 0) {
+        return res.status(400).json({ success: false, error: "PUBLISH_VALIDATION_FAILED", message: `Can't publish yet: ${problems.join(" ")}`, problems });
+      }
+    }
+    await publishMockTest(testSk, !!req.body.is_published);
     res.json({ success: true });
   } catch (error) {
     respondError(res, error, "Failed to update publish state");
@@ -127,7 +174,15 @@ router.patch("/tests/:testId/publish", async (req, res) => {
 // DELETE /api/mock-test-admin/tests/:testId
 router.delete("/tests/:testId", async (req, res) => {
   try {
-    await deleteMockTestCascade(decodeURIComponent(req.params.testId));
+    const testSk = decodeURIComponent(req.params.testId);
+    if (await testHasAttempts(testSk)) {
+      return res.status(409).json({
+        success: false,
+        error: "TEST_HAS_ATTEMPTS",
+        message: "Students have attempted this test, so deleting it would erase their results. Unpublish it instead.",
+      });
+    }
+    await deleteMockTestCascade(testSk);
     res.json({ success: true });
   } catch (error) {
     respondError(res, error, "Failed to delete test");
@@ -151,7 +206,9 @@ router.post("/tests/:testId/questions", async (req, res) => {
     if (!question_en || !Array.isArray(options_en) || options_en.length !== 4 || correct_option_index === undefined || !section) {
       return res.status(400).json({ success: false, error: "question_en, 4 options_en, correct_option_index, and section are required" });
     }
-    const question = await addQuestion(decodeURIComponent(req.params.testId), {
+    const testSk = decodeURIComponent(req.params.testId);
+    if (await rejectIfAttempted(res, testSk)) return;
+    const question = await addQuestion(testSk, {
       question_en,
       question_hi,
       options_en: options_en as [string, string, string, string],
@@ -171,7 +228,13 @@ router.post("/tests/:testId/questions", async (req, res) => {
 // PATCH /api/mock-test-admin/questions/:questionId
 router.patch("/questions/:questionId", async (req, res) => {
   try {
-    await updateQuestion(decodeURIComponent(req.params.questionId), req.body);
+    const questionSk = decodeURIComponent(req.params.questionId);
+    const existing = await getQuestionBySk(questionSk);
+    if (!existing) return res.status(404).json({ success: false, error: "QUESTION_NOT_FOUND" });
+    const updates = pickFields(req.body, MOCK_TEST_QUESTION_EDITABLE_FIELDS);
+    if (Object.keys(updates).length === 0) return res.status(400).json({ success: false, error: "No editable fields provided" });
+    if (changesAny(existing, updates, MOCK_TEST_QUESTION_SCORING_FIELDS) && (await rejectIfAttempted(res, testSkFromQuestionSk(questionSk)!))) return;
+    await updateQuestion(questionSk, updates);
     res.json({ success: true });
   } catch (error) {
     respondError(res, error, "Failed to update question");
@@ -181,7 +244,10 @@ router.patch("/questions/:questionId", async (req, res) => {
 // DELETE /api/mock-test-admin/questions/:questionId
 router.delete("/questions/:questionId", async (req, res) => {
   try {
-    await deleteQuestion(decodeURIComponent(req.params.questionId));
+    const questionSk = decodeURIComponent(req.params.questionId);
+    if (!(await getQuestionBySk(questionSk))) return res.status(404).json({ success: false, error: "QUESTION_NOT_FOUND" });
+    if (await rejectIfAttempted(res, testSkFromQuestionSk(questionSk)!)) return;
+    await deleteQuestion(questionSk);
     res.json({ success: true });
   } catch (error) {
     respondError(res, error, "Failed to delete question");
@@ -210,6 +276,7 @@ router.post("/tests/:testId/questions/bulk", async (req, res) => {
   try {
     const questions = Array.isArray(req.body?.questions) ? req.body.questions : [];
     if (questions.length === 0) return res.status(400).json({ success: false, error: "No questions provided" });
+    if (await rejectIfAttempted(res, decodeURIComponent(req.params.testId))) return;
     const existing = await listQuestionsForAdmin(decodeURIComponent(req.params.testId));
     const startOrder = existing.length > 0 ? Math.max(...existing.map((q) => q.order ?? 0)) + 1 : 0;
     const created = await bulkAddQuestions(decodeURIComponent(req.params.testId), questions, startOrder);
@@ -231,6 +298,7 @@ router.patch("/tests/:testId/questions/sections", async (req, res) => {
         return res.status(400).json({ success: false, error: "Each range needs a valid from/to/section" });
       }
     }
+    if (await rejectIfAttempted(res, decodeURIComponent(req.params.testId))) return;
     await bulkAssignSections(decodeURIComponent(req.params.testId), ranges);
     res.json({ success: true });
   } catch (error) {
